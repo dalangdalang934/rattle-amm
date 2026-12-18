@@ -1,0 +1,113 @@
+use rattle_amm::{SCALE, burn, mint, swap};
+
+const USAGE: &str = "Constant-product AMM | 恒定乘积自动做市
+  ./amm swap X Y DX FEE_BPS
+  ./amm mint X Y SUPPLY DX DY
+  ./amm burn X Y SUPPLY SHARES
+
+Prices, reserves and LP shares accept at most 8 decimal places.
+FEE_BPS is an integer: 30 means 0.30%.
+Example: ./amm swap 1000 2000 100 30";
+
+fn decimal(text: &str) -> Result<u64, &'static str> {
+    let invalid = "expected a nonnegative decimal with at most 8 places";
+    let (whole, fraction) = match text.split_once('.') {
+        Some((_, "")) => return Err(invalid),
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    if whole.is_empty() || fraction.len() > 8 {
+        return Err(invalid);
+    }
+    let mut value = 0u64;
+    for part in [whole, fraction] {
+        for digit in part.bytes() {
+            if !digit.is_ascii_digit() {
+                return Err(invalid);
+            }
+            value = value.checked_mul(10).ok_or("number too large")?;
+            value = value
+                .checked_add((digit - b'0') as u64)
+                .ok_or("number too large")?;
+        }
+    }
+    for _ in fraction.len()..8 {
+        value = value.checked_mul(10).ok_or("number too large")?;
+    }
+    Ok(value)
+}
+
+fn display(value: u64) -> String {
+    format!("{}.{:08}", value / SCALE, value % SCALE)
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("swap") if args.len() == 5 => {
+            let fee_bps = args[4]
+                .parse::<u64>()
+                .map_err(|_| "fee must be integer basis points")?;
+            let result = swap(
+                decimal(&args[1])?,
+                decimal(&args[2])?,
+                decimal(&args[3])?,
+                fee_bps,
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            println!("amount_out = {}", display(result.amount_out));
+            println!("lp_fee = {}", display(result.lp_fee));
+            println!("reserve_x = {}", display(result.reserve_x));
+            println!("reserve_y = {}", display(result.reserve_y));
+            println!("impact_bps = {}", result.impact_bps);
+        }
+        Some("mint") if args.len() == 6 => {
+            let minted = mint(
+                decimal(&args[1])?,
+                decimal(&args[2])?,
+                decimal(&args[3])?,
+                decimal(&args[4])?,
+                decimal(&args[5])?,
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            println!("lp_minted = {}", display(minted));
+        }
+        Some("burn") if args.len() == 5 => {
+            let (amount_x, amount_y) = burn(
+                decimal(&args[1])?,
+                decimal(&args[2])?,
+                decimal(&args[3])?,
+                decimal(&args[4])?,
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            println!("amount_x = {}", display(amount_x));
+            println!("amount_y = {}", display(amount_y));
+        }
+        _ => return Err(USAGE.to_string()),
+    }
+    Ok(())
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        println!("{USAGE}");
+        return;
+    }
+    if let Err(error) = run(&args) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_round_trip() {
+        let ticks = decimal("123.00000001").unwrap();
+        assert_eq!(display(ticks), "123.00000001");
+        assert!(decimal("0.000000001").is_err());
+        assert!(decimal("-1").is_err());
+    }
+}

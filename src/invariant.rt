@@ -1,0 +1,10 @@
+//! Difference between the post-swap and pre-swap reserve products.
+#![dialect(Rattle)]
+
+#[total]
+pub fn growth(before: u128, after: u128) -> u128
+    requires { before ≤ after }
+    ensures { before + result ≡ after }
+{
+    after - before
+}

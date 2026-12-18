@@ -1,0 +1,145 @@
+pub const SCALE: u64 = 100_000_000;
+const BPS: u64 = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidPool,
+    InvalidFee,
+    InvalidAmount,
+    BelowPrecision,
+    Overflow,
+    DecreasingProduct,
+}
+
+#[derive(Debug)]
+pub struct Swap {
+    pub amount_out: u64,
+    pub lp_fee: u64,
+    pub reserve_x: u64,
+    pub reserve_y: u64,
+    pub impact_bps: u64,
+    /// Raw product units (one tick squared).
+    pub k_growth: u128,
+}
+
+fn product(a: u64, b: u64) -> u128 {
+    a as u128 * b as u128
+}
+
+/// Exact-input x -> y. The fee stays in the pool. Only output is floored;
+/// lp_fee reports the whole ticks of the fee, not a rounded input deduction.
+pub fn swap(x: u64, y: u64, dx: u64, fee_bps: u64) -> Result<Swap, Error> {
+    if x == 0 || y == 0 {
+        return Err(Error::InvalidPool);
+    }
+    if dx == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if fee_bps >= BPS {
+        return Err(Error::InvalidFee);
+    }
+    let reserve_x = x.checked_add(dx).ok_or(Error::Overflow)?;
+    let effective = product(dx, BPS - fee_bps);
+    let denominator = product(x, BPS) + effective;
+    let out = effective.checked_mul(y as u128).ok_or(Error::Overflow)? / denominator;
+    if out == 0 {
+        return Err(Error::BelowPrecision);
+    }
+    // The denominator is strictly greater than the effective input.
+    let amount_out = out as u64;
+    let reserve_y = y - amount_out;
+    let before = product(x, y);
+    let after = product(reserve_x, reserve_y);
+    if after < before {
+        return Err(Error::DecreasingProduct);
+    }
+    let k_growth = crate::invariant::growth(before, after);
+    let ideal = product(dx, y);
+    let loss = ideal
+        .checked_sub(product(amount_out, x))
+        .ok_or(Error::DecreasingProduct)?;
+    let impact_bps = loss.checked_mul(BPS as u128).ok_or(Error::Overflow)? / ideal;
+    Ok(Swap {
+        amount_out,
+        lp_fee: (product(dx, fee_bps) / BPS as u128) as u64,
+        reserve_x,
+        reserve_y,
+        impact_bps: impact_bps as u64,
+        k_growth,
+    })
+}
+
+fn sqrt_floor(n: u128) -> u64 {
+    let (mut lo, mut hi) = (0u64, u64::MAX);
+    while lo < hi {
+        let diff = hi - lo;
+        let mid = lo + diff / 2 + diff % 2;
+        if product(mid, mid) <= n {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// Initial liquidity has no locked minimum. Later contributions mint at the
+/// limiting ratio. Both deposits are assumed to enter the pool in full.
+pub fn mint(x: u64, y: u64, supply: u64, dx: u64, dy: u64) -> Result<u64, Error> {
+    if dx == 0 || dy == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if supply == 0 && x == 0 && y == 0 {
+        return Ok(sqrt_floor(product(dx, dy)));
+    }
+    if x == 0 || y == 0 || supply == 0 {
+        return Err(Error::InvalidPool);
+    }
+    x.checked_add(dx).ok_or(Error::Overflow)?;
+    y.checked_add(dy).ok_or(Error::Overflow)?;
+    let shares = (product(dx, supply) / x as u128).min(product(dy, supply) / y as u128);
+    if shares == 0 {
+        return Err(Error::BelowPrecision);
+    }
+    if shares > (u64::MAX - supply) as u128 {
+        return Err(Error::Overflow);
+    }
+    Ok(shares as u64)
+}
+
+/// Pro-rata redemption, rounded down independently for each asset.
+pub fn burn(x: u64, y: u64, supply: u64, shares: u64) -> Result<(u64, u64), Error> {
+    if x == 0 || y == 0 || supply == 0 {
+        return Err(Error::InvalidPool);
+    }
+    if shares == 0 || shares > supply {
+        return Err(Error::InvalidAmount);
+    }
+    let a = product(x, shares) / supply as u128;
+    let b = product(y, shares) / supply as u128;
+    if a == 0 || b == 0 {
+        return Err(Error::BelowPrecision);
+    }
+    Ok((a as u64, b as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fees_stay_in_reserves() {
+        let trade = swap(100 * SCALE, 200 * SCALE, 10 * SCALE, 30).unwrap();
+        assert_eq!(trade.amount_out, 1_813_221_787);
+        assert_eq!(trade.lp_fee, 3_000_000);
+        assert!(trade.k_growth > 0);
+        assert_eq!(trade.reserve_y + trade.amount_out, 200 * SCALE);
+        assert_eq!(swap(1, 1, 1, 10_000).unwrap_err(), Error::InvalidFee);
+    }
+    #[test]
+    fn shares_use_limiting_side() {
+        assert_eq!(mint(0, 0, 0, 4 * SCALE, 9 * SCALE).unwrap(), 6 * SCALE);
+        assert_eq!(mint(100, 200, 50, 10, 21).unwrap(), 5);
+        assert_eq!(burn(100, 200, 50, 5).unwrap(), (10, 20));
+        assert_eq!(burn(100, 200, 50, 51), Err(Error::InvalidAmount));
+    }
+}
